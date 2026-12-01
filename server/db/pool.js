@@ -3,6 +3,7 @@
  */
 
 import pg from 'pg';
+import { seedCuratedTopics } from './seedTopics.js';
 
 const { Pool } = pg;
 
@@ -31,13 +32,48 @@ if (rawConnectionString.includes('@') && rawConnectionString.indexOf('@') !== ra
 const pool = new Pool({
   connectionString,
   ssl: connectionString.includes('localhost') ? false : { rejectUnauthorized: false },
-  connectionTimeoutMillis: 10000,
-  // Force IPv4 to avoid ENETUNREACH errors on Render/Supabase
-  family: 4, 
+  connectionTimeoutMillis: 20000,
+  // Force IPv4 only in production (Render) while allowing dual-stack/IPv6 on local Windows
+  ...(process.env.NODE_ENV === 'production' ? { family: 4 } : {}),
 });
 
 pool.on('error', (err) => {
   console.error('Unexpected error on idle database client:', err.message);
 });
+
+let schemaUpgraded = false;
+let upgradeInFlight = null;
+
+/**
+ * Idempotently ensures acoustic & pacing analytics columns exist on live DBs
+ * without breaking backwards compatibility with earlier MVP rows.
+ */
+export async function ensureSchemaUpgrades() {
+  if (schemaUpgraded) return;
+  if (upgradeInFlight) return upgradeInFlight;
+
+  upgradeInFlight = (async () => {
+    try {
+      await pool.query(`
+        ALTER TABLE analytics
+          ADD COLUMN IF NOT EXISTS depth_score NUMERIC(3,1),
+          ADD COLUMN IF NOT EXISTS delivery_score NUMERIC(3,1),
+          ADD COLUMN IF NOT EXISTS overall_score NUMERIC(3,1),
+          ADD COLUMN IF NOT EXISTS wpm INTEGER,
+          ADD COLUMN IF NOT EXISTS filler_density NUMERIC(4,1),
+          ADD COLUMN IF NOT EXISTS pause_count INTEGER NOT NULL DEFAULT 0;
+        CREATE INDEX IF NOT EXISTS idx_sessions_user_topic ON sessions(user_id, topic_text);
+      `);
+      await seedCuratedTopics(pool);
+      schemaUpgraded = true;
+    } catch (err) {
+      console.warn('Non-fatal schema upgrade check failed:', err.message);
+    } finally {
+      upgradeInFlight = null;
+    }
+  })();
+
+  return upgradeInFlight;
+}
 
 export default pool;

@@ -1,65 +1,52 @@
 /**
- * ai.js — Gemini LLM Helpers (using @google/genai SDK)
- * 
- * Exports: generateContent, withExponentialBackoff, refillTopicCache
+ * ai.js — Single-Provider Groq AI Helpers (Whisper STT + LPU Chat Evaluation)
+ *
+ * Uses a single GROQ_API_KEY across both speech-to-text and rubric evaluation.
+ * Topic selection requires zero AI tokens (served strictly from PostgreSQL).
  */
 
-import { GoogleGenAI } from '@google/genai';
+import Groq from 'groq-sdk';
 import { log } from './logger.js';
-import pool from '../db/pool.js';
 
-const keys = [
-  process.env.GEMINI_API_KEY_PRIMARY,
-  process.env.GEMINI_API_KEY_FALLBACK
-].filter(Boolean);
+export const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-let currentKeyIndex = 0;
-let ai = new GoogleGenAI({ apiKey: keys[currentKeyIndex] });
-
-const rotateKey = () => {
-  if (keys.length < 2) return false;
-  currentKeyIndex = (currentKeyIndex + 1) % keys.length;
-  ai = new GoogleGenAI({ apiKey: keys[currentKeyIndex] });
-  log.warn(`API Quota hit. Rotating to Gemini Key #${currentKeyIndex + 1}...`);
-  return true;
-};
-
-// Default model — gemini-1.5-flash
-const DEFAULT_MODEL = "gemini-1.5-flash";
+export const GROQ_EVAL_MODELS = [
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-20b',
+];
 
 /**
- * Generate content using Gemini with automatic key rotation on quota limits.
+ * Evaluates a spoken transcript against the 4-pillar interview rubric
+ * using Groq's JSON-mode chat completions.
  */
-export const generateContent = async (prompt, modelName = DEFAULT_MODEL) => {
-  try {
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: prompt,
-    });
-    return response.text;
-  } catch (error) {
-    const status = error.status || error.code || 500;
-    const msg = error.message || "";
-    
-    // If Quota Exceeded, attempt rotation
-    if (status === 429 || msg.includes("Quota") || msg.includes("limit")) {
-      if (rotateKey()) {
-        // Re-attempt with new key
-        const response = await ai.models.generateContent({
-          model: modelName,
-          contents: prompt,
-        });
-        return response.text;
-      }
-    }
-    throw error;
-  }
+export const evaluateWithGroq = async (prompt, modelName = GROQ_EVAL_MODELS[0]) => {
+  const completion = await groq.chat.completions.create({
+    model: modelName,
+    messages: [
+      {
+        role: 'system',
+        content: 'You are an expert technical and behavioral interview coach. Respond strictly with valid JSON matching the requested schema.',
+      },
+      { role: 'user', content: prompt },
+    ],
+    response_format: { type: 'json_object' },
+    temperature: 0.3,
+    max_tokens: 2500,
+  });
+
+  let raw = (completion.choices?.[0]?.message?.content || '').trim();
+  // Strip any optional reasoning blocks or markdown wrappers defensively
+  raw = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  if (raw.startsWith('```json')) raw = raw.replace(/```json\n?/, '').replace(/```\n?$/, '').trim();
+  else if (raw.startsWith('```')) raw = raw.replace(/```\n?/, '').replace(/```\n?$/, '').trim();
+  return raw;
 };
 
 /**
- * Exponential backoff wrapper for API calls.
+ * Exponential backoff wrapper for transient 429 / 503 API spikes.
  */
-export const withExponentialBackoff = async (fn, retries = 3, delay = 1000) => {
+export const withExponentialBackoff = async (fn, retries = 2, delay = 800) => {
   for (let i = 0; i < retries; i++) {
     try {
       return await fn();
@@ -67,57 +54,13 @@ export const withExponentialBackoff = async (fn, retries = 3, delay = 1000) => {
       if (i === retries - 1) throw error;
       const msg = error.message || '';
       const status = error.status || error.code || 500;
-      if (status === 429 || status === 503 || msg.includes('429') || msg.includes('503') || msg.includes('high demand')) {
-        log.warn(`Gemini API busy (${status}). Retrying ${i + 1}/${retries} in ${delay}ms...`);
-        await new Promise(res => setTimeout(res, delay));
+      if (status === 429 || status === 503 || msg.includes('429') || msg.includes('503') || msg.includes('rate_limit')) {
+        log.warn(`Groq API busy (${status}). Retrying ${i + 1}/${retries} in ${delay}ms...`);
+        await new Promise((res) => setTimeout(res, delay));
         delay *= 2;
       } else {
         throw error;
       }
     }
-  }
-};
-
-/**
- * Background topic cache refill with lock.
- */
-const refillLock = new Set();
-
-export const refillTopicCache = async (track, difficulty) => {
-  const lockKey = `${track}-${difficulty}`;
-  if (refillLock.has(lockKey)) return;
-  refillLock.add(lockKey);
-
-  log.info(`[Background] Refilling cache for ${track} - ${difficulty}`);
-  const client = await pool.connect();
-  try {
-    const prompt = `Track: "${track}", Difficulty: "${difficulty}". Generate 5 UNIQUE, creative, impromptu speaking questions. JSON array of objects ONLY. No markdown. Format: [{"text": "...", "isBehavioral": boolean}]. isBehavioral=true ONLY if past life/work example required.`;
-    log.info(`[API Call] Gemini triggered (refillTopicCache)`);
-    const text = await withExponentialBackoff(() => generateContent(prompt));
-
-    let cleanText = text.trim();
-    if (cleanText.startsWith('```json')) cleanText = cleanText.replace(/```json\n?/, '').replace(/```\n?$/, '');
-    else if (cleanText.startsWith('```')) cleanText = cleanText.replace(/```\n?/, '').replace(/```\n?$/, '');
-
-    let topics = [];
-    try {
-      topics = JSON.parse(cleanText);
-      if (!Array.isArray(topics)) throw new Error();
-    } catch(e) {
-      topics = cleanText.split('\n').map(t => t.replace(/^[0-9.\-"'\s]+/, '').trim()).filter(t => t.length > 10).map(t => ({text: t, isBehavioral: false}));
-    }
-    
-    for (const t of topics) {
-      await client.query(
-        `INSERT INTO generated_topics(track_name, difficulty, topic_text, is_behavioral, is_used) VALUES($1, $2, $3, $4, false) ON CONFLICT (topic_text) DO NOTHING`,
-        [track, difficulty, t.text || t, t.isBehavioral || false]
-      );
-    }
-    log.info("[Background Cache] Successfully refilled topics");
-  } catch (err) {
-    log.error("[Background Cache] Refill failed:", err.message);
-  } finally {
-    client.release();
-    refillLock.delete(lockKey);
   }
 };

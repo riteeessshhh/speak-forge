@@ -1,29 +1,132 @@
 /**
- * routes/upload.js — Upload & Analysis Route (Transaction-Optimized)
- * 
- * PHASE 1: External AI calls (Supabase, Groq, Gemini) — NO DB connection held
- * PHASE 2: SQL transaction (session, recording, analytics) — DB held ~50ms
+ * routes/upload.js — Upload & 4-Pillar Interview Report Card Route
+ *
+ * PHASE 1: External calls (Supabase Storage, Groq Whisper verbose_json, DSP/NLP, Gemini rubric) — NO DB lock
+ * PHASE 2: Short SQL transaction (session, recording, analytics) — DB held ~50ms
  */
 
 import { Router } from 'express';
 import multer from 'multer';
-import Groq, { toFile } from 'groq-sdk';
+import { toFile } from 'groq-sdk';
 import { log } from '../lib/logger.js';
 import pool from '../db/pool.js';
-import supabase from '../lib/supabase.js';
+import { uploadAudioWithRetry } from '../lib/supabase.js';
 import { verifyToken } from '../middleware/auth.js';
-import { generateContent, withExponentialBackoff } from '../lib/ai.js';
-import { insertSession, insertRecording, insertAnalytics } from '../db/queries.js';
+import {
+  groq,
+  GROQ_EVAL_MODELS,
+  evaluateWithGroq,
+  withExponentialBackoff,
+} from '../lib/ai.js';
+import {
+  calculateDeliveryMetrics,
+  calculateNlpMetrics,
+  buildInterviewReportCard,
+} from '../lib/speechMetrics.js';
+import {
+  insertSession,
+  insertRecording,
+  insertAnalytics,
+  getLatestAttemptForTopic,
+} from '../db/queries.js';
 
 const router = Router();
 const storage = multer.memoryStorage();
 const upload = multer({ storage });
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+
+const ARENA_RUBRIC_GUIDES = {
+  Technical:
+    'Technical Interview: Depth = accuracy, underlying mechanics, edge cases & trade-offs. Structure = Core intuition -> How it works -> Trade-offs/example.',
+  Situational:
+    'Behavioral/Situational Interview: Depth = personal ownership ("I" vs "we"), concrete actions & real outcome. Structure = STAR (Situation -> Task -> Action -> Result).',
+  Unscripted:
+    'Impromptu Fluency: Depth = specific concrete example/reasoning vs generic clichés. Structure = Clear hook/stance -> Supporting points -> Memorable closer.',
+};
+
+function buildEvaluationPrompt(topic, track, difficulty, transcriptText, deliveryMetrics, nlpMetrics) {
+  const arenaGuide = ARENA_RUBRIC_GUIDES[track] || ARENA_RUBRIC_GUIDES.Technical;
+  const level = difficulty || 'medium';
+  return `Evaluate this live 30-90s spoken interview answer fairly.
+
+Arena & Rubric: ${arenaGuide}
+Difficulty: ${level}
+Topic: "${topic}"
+Transcript: "${transcriptText}"
+Objective Delivery Context: ${deliveryMetrics.wpm} WPM (${deliveryMetrics.pacing}), ${nlpMetrics.fillerWordsCount} fillers (${nlpMetrics.fillerDensity}%), ${deliveryMetrics.awkwardPausesCount} long pauses.
+
+DEPTH RUBRIC (fair for a live 30-90s spoken answer at "${level}" level):
+- 0: Off-topic or unrelated gibberish (also set structureScore & clarityScore to 0).
+- 1-3 (Thin / Off-base): Inaccurate core facts or doesn't meaningfully answer the prompt.
+- 4-6 (Basic): Gets the high-level idea right, though brief or missing a clear "why" or example.
+- 7-8 (Solid): Accurate reasoning, personal ownership ("I..."), or a helpful real-world example that lands well.
+- 9-10 (Strong): Thoughtful and complete for a ${level}-level spoken answer — clearly explains how/why with a crisp trade-off, concrete outcome, or vivid example.
+
+RULES:
+1. Calibrate depthScore using the DEPTH RUBRIC above.
+2. FOR EACH OF THE 3 CONTENT CRITERIA (depth, structure, clarity):
+   - Rate 1.0 to 10.0 (or 0 if off-topic).
+   - "...Reason": 1 concise sentence mentioning BOTH positive(s) (if any) AND specific gap(s) explaining why it earned that score.
+   - "...Improvement": 1 crisp actionable fix ONLY if the score < 9.5; if >= 9.5 set to null.
+3. "idealAnswer": Rewrite the user's answer ~10% better — strictly preserve their vocabulary level, core ideas, and natural spoken tone while removing crutches and sharpening flow gradually (NEVER turn it into stiff academic jargon).
+
+Return JSON ONLY (no markdown):
+{
+  "depthScore": number,
+  "depthReason": "string",
+  "depthImprovement": "string|null",
+  "structureScore": number,
+  "structureReason": "string",
+  "structureImprovement": "string|null",
+  "clarityScore": number,
+  "clarityReason": "string",
+  "clarityImprovement": "string|null",
+  "idealAnswer": "string",
+  "starMethodUsed": boolean|null
+}`;
+}
+
+async function runGroqEvaluation(prompt) {
+  let lastError;
+
+  for (const modelName of GROQ_EVAL_MODELS) {
+    try {
+      log.info(`[API Call] Groq rubric evaluation — model: ${modelName}`);
+      const cleaned = await withExponentialBackoff(() => evaluateWithGroq(prompt, modelName), 2, 800);
+      return { parsed: JSON.parse(cleaned), isFallback: false };
+    } catch (err) {
+      lastError = err;
+      const msg = err.message || '';
+      const status = err.status || err.code || 500;
+      if (status === 400 || status === 404 || status === 429 || status === 503 || msg.includes('rate_limit') || err instanceof SyntaxError) {
+        log.warn(`${modelName} unavailable/invalid (${status || err.message}). Trying next Groq model...`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  log.warn(`All Groq eval models failed (${lastError?.message}). Falling back to zero-AI acoustic report card.`);
+  return {
+    parsed: {
+      depthScore: 5.0,
+      depthReason: 'Semantic LLM scoring temporarily paused due to API quota limits; objective DSP delivery metrics are fully scored below.',
+      depthImprovement: 'Review your recorded audio and compare key points against your own notes.',
+      structureScore: 5.0,
+      structureReason: 'Structural LLM grading temporarily unavailable; replay audio below to audit opening, middle steps, and close.',
+      structureImprovement: null,
+      clarityScore: 5.0,
+      clarityReason: 'Scored purely from deterministic sentence readability and vocabulary metrics.',
+      clarityImprovement: null,
+      idealAnswer: '',
+      starMethodUsed: null,
+    },
+    isFallback: true,
+  };
+}
 
 router.post('/', verifyToken, upload.single('audio'), async (req, res) => {
-  const { track, difficulty, topic, isBehavioral } = req.body;
+  const { track, difficulty, topic } = req.body;
   const userId = req.user.id;
-  const isBehavioralBool = isBehavioral === 'true' || isBehavioral === true;
   const audioFile = req.file;
 
   if (!audioFile) {
@@ -37,168 +140,127 @@ router.post('/', verifyToken, upload.single('audio'), async (req, res) => {
 
   try {
     /* ═══════════════════════════════════════════════
-       PHASE 1: EXTERNAL AI CALLS (No DB connection)
+       PHASE 1: STORAGE + WHISPER + DSP + RUBRIC
        ═══════════════════════════════════════════════ */
 
-    // ─── 1. UPLOAD AUDIO TO SUPABASE STORAGE ───
     const tempId = `${Date.now()}-${Math.random().toString(36).substring(2, 8)}`;
     const fileName = `${tempId}.webm`;
-    const { data: storageData, error: storageError } = await supabase.storage
-      .from('recordings')
-      .upload(fileName, audioFile.buffer, {
-        contentType: audioFile.mimetype || 'audio/webm',
-      });
+    const { storedUrl, playableUrl } = await uploadAudioWithRetry(
+      fileName,
+      audioFile.buffer,
+      audioFile.mimetype || 'audio/webm'
+    );
 
-    if (storageError) {
-      throw new Error(`Supabase upload failed: ${storageError.message}`);
-    }
-
-    const { data: publicUrlData } = supabase.storage
-      .from('recordings')
-      .getPublicUrl(fileName);
-    const s3Url = publicUrlData.publicUrl;
-    log.info(`Audio uploaded to Supabase: ${fileName}`);
-
-    // ─── 2. GROQ STT (WHISPER) ───
+    // 2. Groq Whisper transcription with segment timestamps
     const transcription = await groq.audio.transcriptions.create({
       file: await toFile(audioFile.buffer, fileName),
-      model: "whisper-large-v3",
-      response_format: "json",
+      model: 'whisper-large-v3',
+      response_format: 'verbose_json',
+      timestamp_granularities: ['segment'],
     });
-    const transcriptText = transcription.text;
-    log.info(`Transcription complete: ${transcriptText.length} chars`);
+    const transcriptText = transcription.text || '';
 
-    // ─── 3. DETERMINISTIC FILLER WORD COUNT & PRE-FILTER ───
-    const fillerRegex = /\b(u[hm]+|like|you know|basically|actually|literally|so+|well|I mean|right)\b/gi;
-    const fillerMatches = transcriptText.match(fillerRegex) || [];
-    const fillerCount = fillerMatches.length;
-
-    const wordCount = transcriptText?.trim().split(/\s+/).filter(w => w.length > 0).length || 0;
-    const isInvalidSession = wordCount < 3;
-
-    // ─── 4. GEMINI LLM ANALYSIS (The 'Brutal Truth' Layer) ───
-    const prompt = `Analyze this interview response.
-Topic: "${topic}"
-Track: ${track}
-Transcript: "${isInvalidSession ? "[INVALID_SESSION: NO VALID SPEECH DETECTED]" : transcriptText}"
-
-STRICT EVALUATION RULES:
-1. IF TRANSCRIPT IS "[INVALID_SESSION: NO VALID SPEECH DETECTED]":
-   - Set confidenceScore, clarityScore, and structureScore to 0.
-   - Set overallFeedback to: "SpeakForge couldn't hear you clearly. Please ensure your microphone is working and you are answering the prompt."
-   - Set idealAnswer to a STANDARD, simple sample answer for the prompt.
-   - Return EMPTY arrays [] for strengths and weaknesses.
-2. RELEVANCE AUDIT: If transcript is irrelevant noise or "potato salad":
-   - Set all scores to 0.
-   - Set overallFeedback to: "The input provided is irrelevant to the topic. Please stay on track."
-   - Set idealAnswer to a STANDARD sample answer.
-   - Return EMPTY arrays [] for strengths.
-3. SCORING & POLISH (Normal Case):
-   - confidenceScore (1-10), clarityScore (1-10), structureScore (1-10).
-   - idealAnswer: A 10% refactored version of user words using simple vocabulary.
-
-JSON Structure ONLY:
-{
-  "confidenceScore": number,
-  "clarityScore": number,
-  "structureScore": number,
-  "answerLogic": "string",
-  "strengths": ["string"],
-  "weaknesses": ["string"],
-  "overallFeedback": "string",
-  "idealAnswer": "string",
-  "starMethodUsed": boolean|null
-}`;
-    let analysisText;
-    // Models prioritized by user preference (1500 RPD tier)
-    const modelsToTry = ["gemini-1.5-flash", "gemini-flash-latest", "gemini-2.0-flash"];
-    let lastError;
-    for (const modelName of modelsToTry) {
+    // 3. Parse browser DSP vocal energy telemetry
+    let clientTelemetry = null;
+    if (req.body.vocalTelemetry) {
       try {
-        log.info(`[API Call] Gemini triggered (analysis) — model: ${modelName}`);
-        analysisText = await withExponentialBackoff(() => generateContent(prompt, modelName), 2, 1000);
-        log.info(`[API Call] Success with model: ${modelName}`);
-        break;
-      } catch (err) {
-        lastError = err;
-        const msg = err.message || '';
-        const status = err.status || err.code || 500;
-        if (status === 404 || status === 429 || status === 503 || msg.includes('high demand')) {
-          const reason = status === 404 ? 'Not Found' : (status === 429 ? 'Quota' : 'High Demand');
-          log.warn(`${modelName} unavailable (${reason}). Trying next model...`);
-        } else {
-          throw err;
-        }
+        clientTelemetry = JSON.parse(req.body.vocalTelemetry);
+      } catch {
+        log.warn('Ignoring malformed vocalTelemetry JSON payload');
       }
     }
-    if (!analysisText) throw lastError;
 
-    analysisText = analysisText.trim();
+    const deliveryMetrics = calculateDeliveryMetrics(transcription, clientTelemetry);
+    const nlpMetrics = calculateNlpMetrics(transcriptText);
 
-    if (analysisText.startsWith('```json')) {
-      analysisText = analysisText.replace(/```json\n?/, '').replace(/```\n?$/, '');
-    } else if (analysisText.startsWith('```')) {
-      analysisText = analysisText.replace(/```\n?/, '').replace(/```\n?$/, '');
-    }
-
-    let analysisJson;
-    try {
-      analysisJson = JSON.parse(analysisText);
-    } catch (e) {
-      log.warn("Failed to parse Gemini output, creating fallback JSON");
-      analysisJson = {
-        starMethodUsed: null,
-        confidenceScore: 1,
-        clarityScore: 1,
-        structureScore: 1,
-        answerLogic: "Could not parse answer logic.",
-        strengths: ["Audio received"],
-        weaknesses: ["AI parsing failed"],
-        overallFeedback: analysisText,
-        idealAnswer: ""
+    // 4. Short-circuit empty/mic-fail audio locally (0 Gemini tokens wasted!)
+    let llmRaw = {};
+    let isFallback = false;
+    if (nlpMetrics.isInvalidSession) {
+      log.info('Short-circuiting <3 words speech without calling Gemini (0 tokens spent)');
+      llmRaw = {
+        depthScore: 0,
+        structureScore: 0,
+        clarityScore: 0,
+        overallFeedback: "SpeakForge couldn't hear enough clear speech. Check your microphone and answer in complete sentences.",
+        idealAnswer: '',
       };
+    } else {
+      const prompt = buildEvaluationPrompt(topic, track, difficulty, transcriptText, deliveryMetrics, nlpMetrics);
+      const evalRes = await runGroqEvaluation(prompt);
+      llmRaw = evalRes.parsed;
+      isFallback = evalRes.isFallback;
     }
 
-    // Override fillerWordsCount with deterministic Regex ground truth
-    analysisJson.fillerWordsCount = fillerCount;
+    const report = buildInterviewReportCard(deliveryMetrics, nlpMetrics, llmRaw, isFallback);
+    const analysisJson = {
+      ...report,
+      deliveryMetrics,
+      nlpMetrics,
+    };
 
     /* ═══════════════════════════════════════════════
-       PHASE 2: SQL TRANSACTION (~50ms DB hold time)
+       PHASE 2: SHORT SQL TRANSACTION (~50ms DB hold)
        ═══════════════════════════════════════════════ */
 
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
 
+      const priorRow = await getLatestAttemptForTopic(client, userId, topic);
       const sessionId = await insertSession(client, track, difficulty, topic, userId);
-      await insertRecording(client, sessionId, s3Url, transcriptText, analysisJson);
+      await insertRecording(client, sessionId, storedUrl, transcriptText, analysisJson);
       await insertAnalytics(
-        client, sessionId, userId, fillerCount,
-        analysisJson.confidenceScore || null,
-        analysisJson.clarityScore || null,
-        analysisJson.structureScore || null
+        client,
+        sessionId,
+        userId,
+        nlpMetrics.fillerWordsCount,
+        analysisJson.deliveryScore,
+        analysisJson.clarityScore,
+        analysisJson.structureScore,
+        deliveryMetrics.wpm > 0 ? deliveryMetrics.wpm : null,
+        nlpMetrics.fillerDensity,
+        deliveryMetrics.awkwardPausesCount,
+        analysisJson.depthScore,
+        analysisJson.deliveryScore,
+        analysisJson.overallScore
       );
 
       await client.query('COMMIT');
       log.info(`Session ${sessionId} committed successfully.`);
+
+      const previousAttempt = priorRow
+        ? {
+            sessionId: priorRow.session_id,
+            attemptNumber: (priorRow.prior_attempts || 1) + 1,
+            depthScore: priorRow.depth_score !== null ? parseFloat(priorRow.depth_score) : null,
+            structureScore: priorRow.structure_score !== null ? parseFloat(priorRow.structure_score) : null,
+            clarityScore: priorRow.clarity_score !== null ? parseFloat(priorRow.clarity_score) : null,
+            deliveryScore: priorRow.delivery_score !== null ? parseFloat(priorRow.delivery_score) : null,
+            overallScore: priorRow.overall_score !== null ? parseFloat(priorRow.overall_score) : null,
+            fillerWordsCount: priorRow.filler_word_count,
+            wpm: priorRow.wpm,
+            createdAt: priorRow.created_at,
+          }
+        : null;
 
       res.json({
         success: true,
         sessionId,
         transcript: transcriptText,
         analysis: analysisJson,
-        audioUrl: s3Url,
+        audioUrl: playableUrl,
+        previousAttempt,
       });
     } catch (dbError) {
       await client.query('ROLLBACK');
-      log.error("DB transaction failed:", dbError.message);
+      log.error('DB transaction failed:', dbError.message);
       throw dbError;
     } finally {
       client.release();
     }
-
   } catch (error) {
-    log.error("Upload pipeline failed:", error.message);
+    log.error('Upload pipeline failed:', error.message);
     res.status(500).json({ error: error.message || 'Internal server error' });
   }
 });

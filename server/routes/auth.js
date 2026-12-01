@@ -61,8 +61,9 @@ router.post('/signup', validate(signupSchema), async (req, res) => {
  */
 router.post('/login', validate(loginSchema), async (req, res) => {
   const { email, password } = req.validated;
-  const client = await pool.connect();
+  let client;
   try {
+    client = await pool.connect();
     const user = await findUserByEmail(client, email);
     if (!user) {
       return res.status(401).json({ error: 'Invalid email or password.' });
@@ -82,7 +83,7 @@ router.post('/login', validate(loginSchema), async (req, res) => {
     log.error('Login error:', err.message);
     res.status(500).json({ error: 'Internal server error.' });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 
@@ -107,18 +108,17 @@ router.get('/me', async (req, res) => {
   const token = req.cookies.sf_token;
   if (!token) return res.status(401).json({ error: 'Not authenticated.' });
 
+  let client;
   try {
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const client = await pool.connect();
-    try {
-      const user = await findUserById(client, decoded.id);
-      if (!user) return res.status(401).json({ error: 'User not found.' });
-      res.json({ user: { id: user.id, email: user.email, createdAt: user.created_at } });
-    } finally {
-      client.release();
-    }
+    client = await pool.connect();
+    const user = await findUserById(client, decoded.id);
+    if (!user) return res.status(401).json({ error: 'User not found.' });
+    res.json({ user: { id: user.id, email: user.email, createdAt: user.created_at } });
   } catch (err) {
     res.status(401).json({ error: 'Invalid or expired token.' });
+  } finally {
+    if (client) client.release();
   }
 });
 

@@ -5,8 +5,8 @@
 import { useState, useCallback, useEffect, useRef } from "react";
 import { 
   Building2, Cpu, Flame, Rocket, Shuffle, Sparkles, Mic, 
-  ChevronRight, RotateCcw, Square, BarChart3, LogOut, 
-  Loader2, Play, CheckCircle2, History, X, ArrowLeft
+  ChevronRight, Square, BarChart3, LogOut, 
+  Loader2, CheckCircle2, ArrowLeft
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Toaster, toast } from "react-hot-toast";
@@ -18,56 +18,37 @@ import AuthView from "./components/AuthView";
 import Dashboard from "./components/Dashboard";
 import AudioVisualizer from "./components/AudioVisualizer";
 import AudioPlayer from "./components/AudioPlayer";
-import Skeleton, { SkeletonText } from "./components/Skeleton";
+import AnalysisView from "./components/AnalysisView";
+import Skeleton from "./components/Skeleton";
 
-/* ── Card data ── */
+/* ── Card data (3 Curated Zero-Token Arenas: 500 questions each) ── */
 const arenaCards = [
   {
-    id: "interview",
-    trackName: "Interview Prep",
+    id: "technical",
+    trackName: "Technical",
+    icon: Cpu,
+    title: "Technical",
+    description: "CN, OOPS, OS, DBMS, System Design, and verbal DSA problems answerable in minutes.",
+    color: "bg-sky-500",
+    shadowColor: "shadow-sky-500/10",
+    ringColor: "ring-sky-500/50",
+  },
+  {
+    id: "situational",
+    trackName: "Situational",
     icon: Building2,
-    title: "Interview Prep",
-    description: "Behavioral & HR questions from easy icebreakers to tough conflict scenarios.",
+    title: "Situational",
+    description: "HR, behavioral, and real workplace conflict & leadership scenarios.",
     color: "bg-emerald-500",
     shadowColor: "shadow-emerald-500/10",
     ringColor: "ring-emerald-500/50",
   },
   {
-    id: "tech",
-    trackName: "Tech & CS",
-    icon: Cpu,
-    title: "Tech & CS",
-    description: "Data structures, algorithms, systems design, and networking fundamentals.",
-    color: "bg-pink-500",
-    shadowColor: "shadow-pink-500/10",
-    ringColor: "ring-pink-500/50",
-  },
-  {
-    id: "hottakes",
-    trackName: "Hot Takes",
-    icon: Flame,
-    title: "Hot Takes",
-    description: "Defend the indefensible. Practice thinking on your feet under pressure.",
-    color: "bg-rose-500",
-    shadowColor: "shadow-rose-500/10",
-    ringColor: "ring-rose-500/50",
-  },
-  {
-    id: "pitch",
-    trackName: "Creative Pitch",
-    icon: Rocket,
-    title: "Creative Pitch",
-    description: "Sell an idea, a product, or yourself to investors in 60 seconds flat.",
-    color: "bg-orange-500",
-    shadowColor: "shadow-orange-500/10",
-    ringColor: "ring-orange-500/50",
-  },
-  {
-    id: "random",
-    trackName: "True Random",
+    id: "unscripted",
+    trackName: "Unscripted",
     icon: Shuffle,
-    title: "True Random",
-    description: "Bizarre, philosophical, and everyday impromptu questions. Expect chaos.",
+    title: "Unscripted",
+    description: "Random creative, philosophical, and everyday prompts for spontaneous fluency.",
     color: "bg-violet-500",
     shadowColor: "shadow-violet-500/10",
     ringColor: "ring-violet-500/50",
@@ -130,11 +111,12 @@ function AppContent() {
   const [isGeneratingTopic, setIsGeneratingTopic] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisResult, setAnalysisResult] = useState(null);
+  const [sessionMeta, setSessionMeta] = useState({ transcript: "", audioUrl: null, previousAttempt: null });
   const [showDashboard, setShowDashboard] = useState(false);
   const isSessionActive = ["thinking", "recording", "review"].includes(phase);
 
   const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
-  const { status, isRecording, audioUrl, audioBlob, stream, startRecording, stopRecording, clearAudio } = useAudioRecorder();
+  const { status, isRecording, audioUrl, audioBlob, vocalTelemetry, stream, startRecording, stopRecording, clearAudio } = useAudioRecorder();
 
   const [analysisProgress, setAnalysisProgress] = useState(0);
   const [loadingTextIndex, setLoadingTextIndex] = useState(0);
@@ -142,6 +124,7 @@ function AppContent() {
   
   const [recordingTime, setRecordingTime] = useState(0);
   const recordingIntervalRef = useRef(null);
+  const lastTopicRef = useRef(null);
 
   const canGenerate = selectedArena !== null && selectedDifficulty !== null;
   const selectedCard = arenaCards.find((c) => c.id === selectedArena);
@@ -226,6 +209,7 @@ function AppContent() {
         body: JSON.stringify({
           track: selectedCard.trackName,
           difficulty: selectedDifficulty,
+          excludeTopic: lastTopicRef.current || undefined,
         }),
         signal: controller.signal
       });
@@ -241,18 +225,20 @@ function AppContent() {
         };
       } else {
         const errorData = await res.json().catch(() => ({}));
-        toast.error(errorData.error || "AI Forge is busy.");
+        toast.error(errorData.error || "Using offline question bank.");
       }
-    } catch (err) {
-      toast.error("Network lag detected. Using local fallback.");
+    } catch {
+      toast.error("Network lag detected. Using offline question bank.");
     }
 
     setIsGeneratingTopic(false);
     if (generatedTopic) {
+      lastTopicRef.current = generatedTopic.topic;
       setCurrentTopic(generatedTopic);
     } else {
-      const result = getRandomTopic(selectedCard.trackName, selectedDifficulty);
+      const result = getRandomTopic(selectedCard.trackName, selectedDifficulty, lastTopicRef.current);
       if (!result) return;
+      lastTopicRef.current = result.topic;
       setCurrentTopic(result);
     }
     setPhase("thinking");
@@ -299,7 +285,23 @@ function AppContent() {
     setSelectedDifficulty(null);
     setCurrentTopic(null);
     setAnalysisResult(null);
+    setSessionMeta({ transcript: "", audioUrl: null, previousAttempt: null });
     setShowDashboard(false);
+  };
+
+  const handleRetryTopic = (topicObj) => {
+    if (!topicObj) return;
+    clearAudio();
+    setAnalysisResult(null);
+    setSessionMeta({ transcript: "", audioUrl: null, previousAttempt: null });
+    setCurrentTopic({
+      track: topicObj.track,
+      difficulty: topicObj.difficulty || "medium",
+      topic: topicObj.topic,
+      isBehavioral: topicObj.isBehavioral || false,
+    });
+    setShowDashboard(false);
+    setPhase("thinking");
   };
 
   const handleSubmitForAnalysis = async () => {
@@ -313,6 +315,9 @@ function AppContent() {
       formData.append('difficulty', currentTopic.difficulty);
       formData.append('topic', currentTopic.topic);
       formData.append('isBehavioral', currentTopic.isBehavioral || false);
+      if (vocalTelemetry) {
+        formData.append('vocalTelemetry', JSON.stringify(vocalTelemetry));
+      }
       formData.append('audio', audioBlob, `recording.${extension}`);
 
       const response = await fetch(`${API_URL}/api/upload`, {
@@ -328,6 +333,11 @@ function AppContent() {
 
       const data = await response.json();
       setAnalysisResult(data.analysis);
+      setSessionMeta({
+        transcript: data.transcript || "",
+        audioUrl: data.audioUrl || audioUrl,
+        previousAttempt: data.previousAttempt || null,
+      });
       setPhase("analysis");
       toast.success("Analysis complete!");
     } catch (err) {
@@ -348,7 +358,7 @@ function AppContent() {
   if (!isAuthenticated) return <AuthView />;
 
   return (
-    <div className="lg:h-screen lg:overflow-hidden bg-zinc-950 text-white flex flex-col selection:bg-violet-500/30">
+    <div className="min-h-screen bg-zinc-950 text-white flex flex-col selection:bg-violet-500/30">
       {/* Top Progress Bar */}
       <div 
         className="fixed top-0 left-0 h-0.5 bg-gradient-to-r from-violet-600 via-emerald-500 to-sky-500 z-50 transition-all duration-1000 ease-out" 
@@ -406,10 +416,10 @@ function AppContent() {
         </header>
 
       {/* Main Content */}
-      <main className="flex-1 flex flex-col px-4 lg:px-8 py-6 mt-4 lg:mt-0 lg:pt-6 lg:pb-12 overflow-y-auto lg:overflow-hidden">
+      <main className="flex-1 flex flex-col px-4 lg:px-8 py-6 mt-4 lg:mt-0 lg:pt-6 lg:pb-12 overflow-y-auto">
         <div className="max-w-7xl w-full mx-auto flex-1 flex flex-col min-h-0">
           {showDashboard ? (
-            <Dashboard onBack={() => setShowDashboard(false)} />
+            <Dashboard onBack={() => setShowDashboard(false)} onRetryTopic={handleRetryTopic} />
           ) : (
             <>
               {/* PHASE: SELECTION */}
@@ -441,17 +451,18 @@ function AppContent() {
                     {/* Left: Arena Podium */}
                     <div className="flex flex-col min-h-0 max-w-4xl flex-1 w-full">
                       <h2 className="text-[10px] font-bold text-zinc-500 uppercase tracking-[0.2em] flex items-center gap-2 mb-4 self-start">
-                        <Rocket className="w-3 h-3" /> 1. Select Arena
+                        <Rocket className="w-3 h-3" /> 1. Select Arena (1,500 Curated Questions)
                       </h2>
-                      <div className="flex flex-wrap gap-4 lg:overflow-y-auto lg:pr-4 pt-2 pb-8 justify-center items-start">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2 pb-8 items-stretch">
                         {arenaCards.map((card) => (
                           <motion.div 
                             layout
                             key={card.id} 
-                            className="w-full sm:w-[calc(50%-8px)] lg:w-[calc(33.33%-12px)] min-w-full sm:min-w-[260px] p-1"
+                            className="p-1 flex"
                           >
                             <ArenaCard
                               {...card}
+                              questionCount={getTopicCount(card.trackName)}
                               isSelected={selectedArena === card.id}
                               onClick={() => handleArenaSelect(card.id)}
                             />
@@ -468,20 +479,26 @@ function AppContent() {
                             <Flame className="w-3 h-3" /> 2. Intensity
                           </h2>
                           <div className="grid grid-cols-3 gap-2">
-                            {difficulties.map((diff) => (
-                              <button
-                                key={diff.key}
-                                onClick={() => handleDifficultySelect(diff.key)}
-                                className={`flex flex-col items-center justify-center py-3 rounded-xl border transition-all duration-300 active-scale ${
-                                  selectedDifficulty === diff.key
-                                    ? `${diff.color} ${diff.border} ${diff.activeBg} shadow-lg shadow-black/20`
-                                    : `border-zinc-800/80 text-zinc-600 ${diff.bgHover}`
-                                }`}
-                              >
-                                <span className="text-xl mb-1">{diff.emoji}</span>
-                                <span className="text-[9px] font-black uppercase tracking-widest">{diff.label}</span>
-                              </button>
-                            ))}
+                            {difficulties.map((diff) => {
+                              const count = selectedCard ? getTopicCount(selectedCard.trackName, diff.key) : null;
+                              return (
+                                <button
+                                  key={diff.key}
+                                  onClick={() => handleDifficultySelect(diff.key)}
+                                  className={`flex flex-col items-center justify-center py-3 rounded-xl border transition-all duration-300 active-scale cursor-pointer ${
+                                    selectedDifficulty === diff.key
+                                      ? `${diff.color} ${diff.border} ${diff.activeBg} shadow-lg shadow-black/20`
+                                      : `border-zinc-800/80 text-zinc-600 ${diff.bgHover}`
+                                  }`}
+                                >
+                                  <span className="text-xl mb-1">{diff.emoji}</span>
+                                  <span className="text-[9px] font-black uppercase tracking-widest">{diff.label}</span>
+                                  {count !== null && (
+                                    <span className="text-[9px] font-mono opacity-60 mt-0.5">{count}</span>
+                                  )}
+                                </button>
+                              );
+                            })}
                           </div>
                         </div>
 
@@ -601,7 +618,7 @@ function AppContent() {
 
                     <div className="flex items-center justify-center">
                       {status === 'ready' && audioUrl ? (
-                        <AudioPlayer src={audioUrl} />
+                        <AudioPlayer src={audioUrl} fallbackDuration={vocalTelemetry?.durationSec || 0} />
                       ) : (
                         <div className="flex flex-center flex-col items-center gap-4 text-zinc-500 py-12 bg-zinc-900/20 rounded-3xl border border-zinc-800/50 w-full max-w-md">
                           <div className="relative">
@@ -653,74 +670,18 @@ function AppContent() {
 
               {/* PHASE: ANALYSIS */}
               {phase === "analysis" && analysisResult && (
-                <div className="animate-fade-in-up space-y-10 pb-20">
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                    {[
-                      { label: "Confidence", val: analysisResult.confidenceScore, color: "text-violet-400" },
-                      { label: "Clarity", val: analysisResult.clarityScore, color: "text-emerald-400" },
-                      { label: "Structure", val: analysisResult.structureScore, color: "text-amber-400" },
-                      { label: "Fillers", val: analysisResult.fillerWordsCount, color: "text-rose-400" }
-                    ].map(stat => (
-                      <div key={stat.label} className="bg-zinc-900/50 border border-zinc-800/50 p-6 rounded-3xl text-center">
-                        <span className="text-[10px] font-black text-zinc-500 uppercase tracking-widest block mb-2">{stat.label}</span>
-                        <div className={`text-3xl font-black ${stat.color}`}>{stat.val}{stat.label !== 'Fillers' && <span className="text-xs opacity-30">/10</span>}</div>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="grid lg:grid-cols-5 gap-10">
-                    <div className="lg:col-span-3 space-y-8">
-                      <div className="bg-zinc-900/40 border border-zinc-800/60 rounded-3xl p-8 space-y-8">
-                        <div className="space-y-4">
-                          <h3 className="text-xs font-black text-zinc-500 uppercase tracking-widest flex items-center gap-2">
-                            <Sparkles className="w-4 h-4 text-violet-400" /> Coaching Insight
-                          </h3>
-                          <p className="text-zinc-300 leading-relaxed italic text-sm">"{analysisResult.overallFeedback}"</p>
-                        </div>
-                        
-                        <div className="grid sm:grid-cols-2 gap-8 pt-4 border-t border-zinc-800/50">
-                          {analysisResult.strengths && analysisResult.strengths.length > 0 && (
-                            <div className="space-y-4">
-                              <h4 className="text-[10px] font-black text-emerald-500 uppercase tracking-widest">Strengths</h4>
-                              <ul className="space-y-2">
-                                {analysisResult.strengths.map((s, i) => (
-                                  <li key={i} className="text-xs text-zinc-400 flex items-start gap-2">
-                                    <div className="w-1 h-1 rounded-full bg-emerald-500 mt-1.5 shrink-0" /> {s}
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {analysisResult.weaknesses && analysisResult.weaknesses.length > 0 && (
-                            <div className="space-y-4">
-                              <h4 className="text-[10px] font-black text-amber-500 uppercase tracking-widest">Growth Areas</h4>
-                              <ul className="space-y-2">
-                                {analysisResult.weaknesses.map((w, i) => (
-                                  <li key={i} className="text-xs text-zinc-400 flex items-start gap-2">
-                                    <div className="w-1 h-1 rounded-full bg-amber-500 mt-1.5 shrink-0" /> {w}
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    <div className="lg:col-span-2 space-y-6">
-                      <div className="bg-gradient-to-br from-violet-600/10 to-transparent border border-violet-500/20 rounded-3xl p-8 space-y-6 sticky top-32">
-                        <div className="space-y-2">
-                          <span className="text-[10px] font-black text-violet-400 uppercase tracking-widest">Model Response</span>
-                          <h3 className="text-xl font-bold">You could say something like this...</h3>
-                        </div>
-                        <p className="text-zinc-200 text-sm leading-relaxed italic opacity-80">"{analysisResult.idealAnswer}"</p>
-                        <button onClick={handleReset} className="w-full py-4 rounded-2xl bg-zinc-100 text-zinc-950 font-black text-xs uppercase tracking-widest hover:bg-white transition-all cursor-pointer">
-                          Start New Session
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
+                <AnalysisView
+                  topic={currentTopic?.topic}
+                  track={currentTopic?.track}
+                  difficulty={currentTopic?.difficulty}
+                  analysis={analysisResult}
+                  transcript={sessionMeta.transcript}
+                  audioUrl={sessionMeta.audioUrl || audioUrl}
+                  previousAttempt={sessionMeta.previousAttempt}
+                  onRetry={() => handleRetryTopic(currentTopic)}
+                  onDone={handleReset}
+                  doneLabel="Start New Session"
+                />
               )}
             </>
           )}
@@ -730,15 +691,13 @@ function AppContent() {
   );
 }
 
-function ArenaCard({ icon: Icon, title, description, color, shadowColor, ringColor, isSelected, onClick }) {
+function ArenaCard({ icon: Icon, title, description, questionCount, color, shadowColor, ringColor, isSelected, onClick }) {
   const glowColor = color.replace('bg-', 'from-').replace('-500', '-500/20');
   
   // Sharp 'Electrified' Selection Styles
   const selectionStyles = {
+    'bg-sky-500': 'border-sky-500/50 ring-2 ring-sky-500/50 shadow-lg shadow-sky-500/20 bg-sky-500/5',
     'bg-emerald-500': 'border-emerald-500/50 ring-2 ring-emerald-500/50 shadow-lg shadow-emerald-500/20 bg-emerald-500/5',
-    'bg-pink-500': 'border-pink-500/50 ring-2 ring-pink-500/50 shadow-lg shadow-pink-500/20 bg-pink-500/5',
-    'bg-rose-500': 'border-rose-500/50 ring-2 ring-rose-500/50 shadow-lg shadow-rose-500/20 bg-rose-500/5',
-    'bg-orange-500': 'border-orange-500/50 ring-2 ring-orange-500/50 shadow-lg shadow-orange-500/20 bg-orange-500/5',
     'bg-violet-500': 'border-violet-500/50 ring-2 ring-violet-500/50 shadow-lg shadow-violet-500/20 bg-violet-500/5',
   };
 
@@ -748,26 +707,33 @@ function ArenaCard({ icon: Icon, title, description, color, shadowColor, ringCol
   return (
     <button
       onClick={onClick}
-      className={`w-full group relative text-left backdrop-blur-xl border transition-all duration-500 cursor-pointer rounded-2xl p-6 ${
+      className={`w-full group relative text-left backdrop-blur-xl border transition-all duration-500 cursor-pointer rounded-2xl p-6 flex flex-col justify-between ${
         isSelected
           ? `bg-zinc-800/80 ${activeStyles} -translate-y-1 scale-102 z-10`
           : "bg-zinc-900/40 border-zinc-800/50 hover:border-zinc-700 hover:bg-zinc-800/30 shadow-xl shadow-black/20"
       }`}
     >
       <div className="flex flex-col gap-5">
-        <div className="relative">
-          {/* Track Icon Aura - Compressed for Sharpness */}
-          <div className={`absolute inset-0 bg-gradient-to-br ${glowColor} to-transparent blur-xl rounded-full transition-opacity duration-500 ${
-            isSelected ? "opacity-60" : "opacity-30 group-hover:opacity-50"
-          }`} />
-          
-          <div className={`relative w-12 h-12 rounded-2xl flex items-center justify-center flex-shrink-0 shadow-lg group-hover:scale-110 transition-all duration-500 ${
-            isSelected ? `${color} ring-2 ring-white/20` : `${color} bg-opacity-10`
-          }`}>
-            <Icon className={`w-6 h-6 transition-colors duration-500 ${
-              isSelected ? "text-white" : iconColorClass
+        <div className="flex items-center justify-between">
+          <div className="relative">
+            {/* Track Icon Aura - Compressed for Sharpness */}
+            <div className={`absolute inset-0 bg-gradient-to-br ${glowColor} to-transparent blur-xl rounded-full transition-opacity duration-500 ${
+              isSelected ? "opacity-60" : "opacity-30 group-hover:opacity-50"
             }`} />
+            
+            <div className={`relative w-12 h-12 rounded-2xl flex items-center justify-center flex-shrink-0 shadow-lg group-hover:scale-110 transition-all duration-500 ${
+              isSelected ? `${color} ring-2 ring-white/20` : `${color} bg-opacity-10`
+            }`}>
+              <Icon className={`w-6 h-6 transition-colors duration-500 ${
+                isSelected ? "text-white" : iconColorClass
+              }`} />
+            </div>
           </div>
+          {questionCount > 0 && (
+            <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-zinc-800/70 border border-zinc-700/50 text-zinc-400">
+              {questionCount} Qs
+            </span>
+          )}
         </div>
         
         <div className="flex-1 min-w-0">
@@ -775,7 +741,7 @@ function ArenaCard({ icon: Icon, title, description, color, shadowColor, ringCol
             <h3 className={`text-sm font-bold truncate tracking-tight transition-colors duration-500 ${isSelected ? "text-white" : "text-zinc-100"}`}>{title}</h3>
             <ChevronRight className={`w-4 h-4 flex-shrink-0 transition-all duration-500 ${isSelected ? "text-white translate-x-1" : "text-zinc-600 group-hover:text-zinc-400 group-hover:translate-x-1"}`} />
           </div>
-          <p className={`text-[10px] leading-relaxed line-clamp-2 font-medium transition-colors duration-500 ${isSelected ? "text-white/90" : "text-zinc-500 opacity-70"}`}>{description}</p>
+          <p className={`text-[11px] leading-relaxed line-clamp-3 font-medium transition-colors duration-500 ${isSelected ? "text-white/90" : "text-zinc-500 opacity-80"}`}>{description}</p>
         </div>
       </div>
     </button>

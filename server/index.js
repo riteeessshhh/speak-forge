@@ -9,6 +9,7 @@ import express from 'express';
 import cors from 'cors';
 import cookieParser from 'cookie-parser';
 import { log } from './lib/logger.js';
+import { ensureSchemaUpgrades } from './db/pool.js';
 
 // Route Imports
 import authRoutes from './routes/auth.js';
@@ -55,6 +56,12 @@ app.use((req, res, next) => {
   next();
 });
 
+// Ensure schema upgrades before serving API traffic (no-op after first success)
+app.use('/api', async (req, res, next) => {
+  await ensureSchemaUpgrades();
+  next();
+});
+
 // Route Mounts
 app.use('/api/auth', authRoutes);
 app.use('/api/generate-topic', topicRoutes);
@@ -74,6 +81,7 @@ app.use((err, req, res, next) => {
 });
 
 // Start Server
+ensureSchemaUpgrades();
 app.listen(PORT, () => {
   log.info(`SpeakForge Server running on port ${PORT}`);
   log.info(`CORS allowed from: ${baseOrigin} (and / version)`);

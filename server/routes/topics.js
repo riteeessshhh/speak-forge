@@ -1,7 +1,8 @@
 /**
- * routes/topics.js — Topic Generation Route
- * 
- * POST / (mounted at /api/generate-topic)
+ * routes/topics.js — Zero-Token Database Question Selector
+ *
+ * POST /        (mounted at /api/generate-topic) — serves curated DB topics with zero LLM calls
+ * GET  /stats   (mounted at /api/generate-topic/stats) — verifies arena/difficulty distribution
  */
 
 import { Router } from 'express';
@@ -11,9 +12,8 @@ import pool from '../db/pool.js';
 import { verifyToken } from '../middleware/auth.js';
 import { validate } from '../middleware/validate.js';
 import { topicSchema } from '../schemas/index.js';
-import { generateContent, withExponentialBackoff, refillTopicCache } from '../lib/ai.js';
+import { loadCuratedQuestions } from '../db/seedTopics.js';
 import {
-  countCachedTopics,
   getUnseenTopic,
   getLruTopic,
   getRandomTopic,
@@ -22,90 +22,107 @@ import {
 
 const router = Router();
 
-const generateLimiter = rateLimit({
-  windowMs: 1 * 60 * 1000,
-  max: 5,
-  message: { error: "Forge is busy. Falling back to local data." },
+const topicLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  message: { error: 'Too many topic requests. Please slow down.' },
   standardHeaders: true,
   legacyHeaders: false,
 });
 
-router.post('/', verifyToken, generateLimiter, validate(topicSchema), async (req, res) => {
-  const { track, difficulty } = req.validated;
+function pickInMemoryFallback(track, difficulty) {
+  const bank = loadCuratedQuestions().filter(
+    (q) => q.track === track && q.difficulty === difficulty
+  );
+  if (bank.length === 0) return null;
+  return bank[Math.floor(Math.random() * bank.length)];
+}
+
+/**
+ * POST /
+ * Selects a question purely from the 1,500-question PostgreSQL bank:
+ * 1) Never completed by this user (checks full lifetime session history)
+ * 2) Once all questions in (track, difficulty) are completed: Least Recently Completed (MAX(created_at) ASC)
+ * 3) Fallback only if DB has no matching rows
+ */
+router.post('/', verifyToken, topicLimiter, validate(topicSchema), async (req, res) => {
+  const { track, difficulty, excludeTopic } = req.validated;
   const userId = req.user.id;
 
-  log.info(`Generating topic for: ${track} | User: ${userId}`);
-  const client = await pool.connect();
+  log.info(`Selecting DB question: ${track} (${difficulty}) | User: ${userId}`);
 
+  let client = null;
   try {
-    // 1. Check if we have any topics in the database
-    let topic = null;
+    client = await pool.connect();
 
-    // Try unseen topic for this user
+    let topic = null;
+    let selectionMode = 'unseen';
+
     if (userId) {
-      topic = await getUnseenTopic(client, track, difficulty, userId);
-      // Try LRU fallback if no unseen ones
+      topic = await getUnseenTopic(client, track, difficulty, userId, excludeTopic || null);
       if (!topic) {
         topic = await getLruTopic(client, track, difficulty, userId);
+        selectionMode = 'least-recent';
       }
     }
 
-    // Random fallback if still no topic
     if (!topic) {
       topic = await getRandomTopic(client, track, difficulty);
+      selectionMode = 'random';
     }
 
-    // 2. If we found a topic in DB, use it and RETURN immediately
     if (topic) {
-      log.info(`Found topic in DB: "${topic.topic_text.substring(0, 30)}..."`);
       await markTopicUsed(client, topic.id);
       return res.json({
         topic: topic.topic_text,
         track,
         difficulty,
         isBehavioral: topic.is_behavioral || false,
+        source: 'database',
+        selectionMode,
       });
     }
+  } catch (error) {
+    log.warn(`DB topic lookup unavailable (${error.message}). Using server question bank.`);
+  } finally {
+    if (client) client.release();
+  }
 
-    // 3. ONLY if DB is completely empty, call Gemini to generate fresh ones
-    log.warn(`No topics found in DB for ${track}/${difficulty}. Generating fresh via Gemini...`);
-    const prompt = `Generate 5 unique impromptu speaking questions for "${track}" at "${difficulty}". JSON array: [{"text": "...", "isBehavioral": boolean}].`;
-    log.info("[API Call] Gemini triggered (fresh-generation)");
-    let text = await withExponentialBackoff(() => generateContent(prompt, "gemini-1.5-flash"), 2, 1000);
-    text = text.trim();
-    if (text.startsWith('```json')) text = text.replace(/```json\n?/, '').replace(/```\n?$/, '');
-    else if (text.startsWith('```')) text = text.replace(/```\n?/, '').replace(/```\n?$/, '');
-
-    let fallbackTopics = [];
-    try {
-      fallbackTopics = JSON.parse(text);
-      if (!Array.isArray(fallbackTopics)) throw new Error();
-      
-      // Save all 5 generated topics to the database for future use
-      for (const t of fallbackTopics) {
-        await client.query(
-          `INSERT INTO generated_topics(track_name, difficulty, topic_text, is_behavioral, is_used) 
-           VALUES($1, $2, $3, $4, false) ON CONFLICT (topic_text) DO NOTHING`,
-          [track, difficulty, t.text || t, t.isBehavioral || false]
-        );
-      }
-    } catch(e) {
-      fallbackTopics = [{text: text, isBehavioral: false}];
-    }
-
-    const finalTopic = fallbackTopics[0];
+  const fallback = pickInMemoryFallback(track, difficulty);
+  if (fallback) {
     return res.json({
-      topic: finalTopic?.text || text,
+      topic: fallback.text,
       track,
       difficulty,
-      isBehavioral: finalTopic?.isBehavioral || false,
+      isBehavioral: fallback.isBehavioral || false,
+      source: 'curated-bank',
     });
+  }
 
-  } catch (error) {
-    log.error("Topic generation failed:", error.message);
-    res.status(503).json({ error: 'Forge is busy. Falling back to local data.' });
+  return res.status(404).json({ error: `No questions found for ${track}/${difficulty}.` });
+});
+
+/**
+ * GET /stats
+ * Returns topic counts grouped by arena & difficulty directly from PostgreSQL.
+ */
+router.get('/stats', verifyToken, async (req, res) => {
+  let client = null;
+  try {
+    client = await pool.connect();
+    const result = await client.query(
+      `SELECT track_name, difficulty, COUNT(*)::int AS count
+       FROM generated_topics
+       WHERE track_name IN ('Technical', 'Situational', 'Unscripted')
+       GROUP BY track_name, difficulty
+       ORDER BY track_name, difficulty`
+    );
+    return res.json({ source: 'database', breakdown: result.rows });
+  } catch (err) {
+    log.warn(`Topic stats DB unavailable (${err.message})`);
+    return res.status(503).json({ error: 'Database unavailable.' });
   } finally {
-    client.release();
+    if (client) client.release();
   }
 });
 

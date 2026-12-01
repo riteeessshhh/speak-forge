@@ -5,11 +5,11 @@
  */
 
 import { useState, useEffect } from "react";
-import { BarChart3, TrendingUp, TrendingDown, Minus, ArrowLeft, Loader2, Sparkles, Mic, History } from "lucide-react";
-import Skeleton, { SkeletonText, SkeletonCircle } from "./Skeleton";
+import { BarChart3, TrendingUp, ArrowLeft, Loader2, Sparkles, Mic, History, Gauge, ChevronRight } from "lucide-react";
+import { toast } from "react-hot-toast";
+import Skeleton from "./Skeleton";
+import AnalysisView from "./AnalysisView";
 import { 
-  LineChart, 
-  Line, 
   XAxis, 
   YAxis, 
   CartesianGrid, 
@@ -21,10 +21,28 @@ import {
 
 const API_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
-export default function Dashboard({ onBack }) {
+export default function Dashboard({ onBack, onRetryTopic }) {
   const [data, setData] = useState(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [selectedReplay, setSelectedReplay] = useState(null);
+  const [loadingSessionId, setLoadingSessionId] = useState(null);
+
+  const openSessionReplay = async (sessionId) => {
+    setLoadingSessionId(sessionId);
+    try {
+      const res = await fetch(`${API_URL}/api/analytics/sessions/${sessionId}`, {
+        credentials: 'include',
+      });
+      if (!res.ok) throw new Error('Failed to load session replay');
+      const json = await res.json();
+      setSelectedReplay(json);
+    } catch (err) {
+      toast.error(err.message || 'Could not load session replay');
+    } finally {
+      setLoadingSessionId(null);
+    }
+  };
 
   useEffect(() => {
     (async () => {
@@ -79,6 +97,54 @@ export default function Dashboard({ onBack }) {
 
   const sessions = data?.sessions || [];
   const totalSessions = parseInt(data?.summary?.total_sessions || 0);
+  const avgWpm = data?.summary?.avg_wpm ? Math.round(parseFloat(data.summary.avg_wpm)) : null;
+
+  // Replay View for a Clicked Past Session
+  if (selectedReplay) {
+    const { session, recording, attempts = [] } = selectedReplay;
+    const currIdx = attempts.findIndex((a) => a.session_id === session.sessionId);
+    const prevRow = currIdx > 0 ? attempts[currIdx - 1] : null;
+    const previousAttempt = prevRow
+      ? {
+          sessionId: prevRow.session_id,
+          attemptNumber: currIdx + 1,
+          depthScore: prevRow.depth_score !== null ? parseFloat(prevRow.depth_score) : null,
+          structureScore: prevRow.structure_score !== null ? parseFloat(prevRow.structure_score) : null,
+          clarityScore: prevRow.clarity_score !== null ? parseFloat(prevRow.clarity_score) : null,
+          deliveryScore: prevRow.delivery_score !== null ? parseFloat(prevRow.delivery_score) : null,
+          fillerWordsCount: prevRow.filler_word_count,
+          wpm: prevRow.wpm,
+        }
+      : null;
+
+    return (
+      <AnalysisView
+        topic={session.topic}
+        track={session.track}
+        difficulty={session.difficulty}
+        analysis={recording.analysis}
+        transcript={recording.transcript}
+        audioUrl={recording.s3Url}
+        previousAttempt={previousAttempt}
+        attempts={attempts}
+        activeSessionId={session.sessionId}
+        onSelectAttempt={openSessionReplay}
+        onRetry={
+          onRetryTopic
+            ? () =>
+                onRetryTopic({
+                  track: session.track,
+                  difficulty: session.difficulty,
+                  topic: session.topic,
+                  isBehavioral: session.track === "Situational",
+                })
+            : null
+        }
+        onDone={() => setSelectedReplay(null)}
+        doneLabel="Back to Analytics"
+      />
+    );
+  }
 
   // ─── 1. MOMENTUM ENGINE (Recency-Weighted Metrics) ───
   const calculateRecentMetrics = (sessionList, windowSize = 10) => {
@@ -93,7 +159,7 @@ export default function Dashboard({ onBack }) {
     const last10 = sessionList.slice(0, windowSize);
     const prev10 = sessionList.slice(windowSize, windowSize * 2);
 
-    const metrics = ["confidence_score", "clarity_score", "structure_score", "filler_word_count"];
+    const metrics = ["depth_score", "structure_score", "clarity_score", "delivery_score", "filler_word_count"];
     const results = {};
 
     metrics.forEach(m => {
@@ -140,8 +206,9 @@ export default function Dashboard({ onBack }) {
     
     return {
       name: label,
+      Depth: s.depth_score && s.depth_score > 0 ? parseFloat(s.depth_score) : null,
       Clarity: s.clarity_score && s.clarity_score > 0 ? parseFloat(s.clarity_score) : null,
-      Confidence: s.confidence_score && s.confidence_score > 0 ? parseFloat(s.confidence_score) : null,
+      Delivery: s.delivery_score && s.delivery_score > 0 ? parseFloat(s.delivery_score) : null,
       topic: s.topic_text,
       date: dateStr
     };
@@ -173,27 +240,19 @@ export default function Dashboard({ onBack }) {
 
   const summaryCards = [
     { 
-      label: "Lifetime Sessions", 
+      label: "Sessions", 
       value: totalSessions, 
-      subtitle: "Total practice volume",
-      color: "text-violet-400", 
+      subtitle: `Focus: ${focusArea}`,
+      color: "text-zinc-200", 
       icon: Mic 
     },
     { 
-      label: "Confidence", 
-      value: recentMetrics.confidence_score.value, 
+      label: "Depth", 
+      value: recentMetrics.depth_score.value, 
       suffix: "/10", 
-      color: "text-emerald-400", 
-      icon: TrendingUp,
-      trend: recentMetrics.confidence_score
-    },
-    { 
-      label: "Clarity", 
-      value: recentMetrics.clarity_score.value, 
-      suffix: "/10", 
-      color: "text-sky-400", 
-      icon: Sparkles,
-      trend: recentMetrics.clarity_score
+      color: "text-violet-400", 
+      icon: History,
+      trend: recentMetrics.depth_score
     },
     { 
       label: "Structure", 
@@ -204,11 +263,28 @@ export default function Dashboard({ onBack }) {
       trend: recentMetrics.structure_score
     },
     { 
-      label: "Focus Area", 
-      value: focusArea, 
-      subtitle: "Most active track",
-      color: "text-rose-400", 
-      icon: History,
+      label: "Clarity", 
+      value: recentMetrics.clarity_score.value, 
+      suffix: "/10", 
+      color: "text-sky-400", 
+      icon: Sparkles,
+      trend: recentMetrics.clarity_score
+    },
+    { 
+      label: "Delivery", 
+      value: recentMetrics.delivery_score.value, 
+      suffix: "/10", 
+      color: "text-emerald-400", 
+      icon: TrendingUp,
+      trend: recentMetrics.delivery_score
+    },
+    { 
+      label: "Avg Pace", 
+      value: avgWpm ? `${avgWpm}` : "—",
+      suffix: avgWpm ? " WPM" : "",
+      subtitle: "Target: 130–165",
+      color: "text-cyan-400", 
+      icon: Gauge,
     },
   ];
 
@@ -246,7 +322,7 @@ export default function Dashboard({ onBack }) {
       {totalSessions > 0 ? (
         <div className="space-y-6">
           {/* Summary Cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-5 gap-3 lg:gap-4 px-4 lg:px-0">
+          <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 lg:gap-4 px-4 lg:px-0">
             {summaryCards.map((card) => (
               <div
                 key={card.label}
@@ -284,14 +360,17 @@ export default function Dashboard({ onBack }) {
             <div className="flex flex-col sm:flex-row items-center justify-between gap-4">
               <div className="space-y-1 text-center sm:text-left">
                 <h3 className="text-sm font-bold text-zinc-300 uppercase tracking-widest">Growth Trajectory</h3>
-                <p className="text-xs text-zinc-500">Visualizing Clarity and Confidence across your latest sessions</p>
+                <p className="text-xs text-zinc-500">Visualizing Depth, Clarity, and Delivery across your latest sessions</p>
               </div>
               <div className="flex items-center gap-4 text-[10px] font-bold uppercase tracking-wider">
+                <div className="flex items-center gap-1.5 text-violet-400">
+                  <div className="w-2 h-2 rounded-full bg-violet-400" /> Depth
+                </div>
                 <div className="flex items-center gap-1.5 text-sky-400">
                   <div className="w-2 h-2 rounded-full bg-sky-400" /> Clarity
                 </div>
                 <div className="flex items-center gap-1.5 text-emerald-400">
-                  <div className="w-2 h-2 rounded-full bg-emerald-400" /> Confidence
+                  <div className="w-2 h-2 rounded-full bg-emerald-400" /> Delivery
                 </div>
               </div>
             </div>
@@ -307,11 +386,15 @@ export default function Dashboard({ onBack }) {
               <ResponsiveContainer width="100%" aspect={4}>
                 <AreaChart data={chartData} margin={{ top: 10, right: 20, left: 0, bottom: 40 }}>
                   <defs>
+                    <linearGradient id="colorDepth" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="5%" stopColor="#8b5cf6" stopOpacity={0.1}/>
+                      <stop offset="95%" stopColor="#8b5cf6" stopOpacity={0}/>
+                    </linearGradient>
                     <linearGradient id="colorClarity" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#38bdf8" stopOpacity={0.1}/>
                       <stop offset="95%" stopColor="#38bdf8" stopOpacity={0}/>
                     </linearGradient>
-                    <linearGradient id="colorConfidence" x1="0" y1="0" x2="0" y2="1">
+                    <linearGradient id="colorDelivery" x1="0" y1="0" x2="0" y2="1">
                       <stop offset="5%" stopColor="#10b981" stopOpacity={0.1}/>
                       <stop offset="95%" stopColor="#10b981" stopOpacity={0}/>
                     </linearGradient>
@@ -337,6 +420,18 @@ export default function Dashboard({ onBack }) {
                   <RechartsTooltip content={<CustomTooltip />} />
                   <Area 
                     type="monotone" 
+                    dataKey="Depth" 
+                    stroke="#8b5cf6" 
+                    strokeWidth={2} 
+                    fillOpacity={1} 
+                    fill="url(#colorDepth)" 
+                    animationDuration={1500} 
+                    connectNulls={true}
+                    dot={{ r: 3, strokeWidth: 0, fill: '#8b5cf6' }}
+                    activeDot={{ r: 5, strokeWidth: 0 }}
+                  />
+                  <Area 
+                    type="monotone" 
                     dataKey="Clarity" 
                     stroke="#38bdf8" 
                     strokeWidth={2.5} 
@@ -349,11 +444,11 @@ export default function Dashboard({ onBack }) {
                   />
                   <Area 
                     type="monotone" 
-                    dataKey="Confidence" 
+                    dataKey="Delivery" 
                     stroke="#10b981" 
                     strokeWidth={2.5} 
                     fillOpacity={1} 
-                    fill="url(#colorConfidence)" 
+                    fill="url(#colorDelivery)" 
                     animationDuration={1500} 
                     connectNulls={true}
                     dot={{ r: 3, strokeWidth: 0, fill: '#10b981' }}
@@ -364,17 +459,20 @@ export default function Dashboard({ onBack }) {
             </div>
           </div>
 
-          {/* Recent Activity - Hidden on Desktop, Visible on Mobile */}
-          <div className="lg:hidden bg-zinc-900/30 border border-zinc-800/50 rounded-3xl overflow-hidden mx-4 lg:mx-0">
+          {/* Recent Activity — Interactive Replay Table on All Screen Sizes */}
+          <div className="bg-zinc-900/30 border border-zinc-800/50 rounded-3xl overflow-hidden mx-4 lg:mx-0">
             <div className="px-6 py-4 border-b border-zinc-800/50 flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <History className="w-4 h-4 text-zinc-500" />
-                <span className="text-sm font-bold text-zinc-300 uppercase tracking-widest">Recent Activity</span>
+                <span className="text-sm font-bold text-zinc-300 uppercase tracking-widest">Session Archive</span>
+                <span className="hidden sm:inline text-[11px] text-zinc-500 font-medium">
+                  Click any session to replay audio &amp; review telemetry
+                </span>
               </div>
               <div className="hidden sm:flex items-center gap-2">
                 <div className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                 <span className="text-[10px] font-bold text-emerald-500/80 uppercase tracking-widest">
-                  Latest {Math.min(sessions.length, 10)} Sessions
+                  Latest {Math.min(sessions.length, 20)} Sessions
                 </span>
               </div>
             </div>
@@ -384,19 +482,32 @@ export default function Dashboard({ onBack }) {
                 <thead>
                   <tr className="bg-zinc-900/50 border-b border-zinc-800/50">
                     <th className="px-6 py-4 text-[10px] text-zinc-500 font-black uppercase tracking-widest">Session Topic</th>
-                    <th className="px-4 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Track</th>
-                    <th className="px-4 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Clarity</th>
-                    <th className="px-4 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Structure</th>
-                    <th className="px-4 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Fillers</th>
+                    <th className="px-4 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Arena</th>
+                    <th className="px-3 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Depth</th>
+                    <th className="px-3 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Structure</th>
+                    <th className="px-3 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Clarity</th>
+                    <th className="px-3 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Delivery</th>
+                    <th className="px-3 py-4 text-center text-[10px] text-zinc-500 font-black uppercase tracking-widest">Pace</th>
                     <th className="px-6 py-4 text-right text-[10px] text-zinc-500 font-black uppercase tracking-widest">Date</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-zinc-800/30">
-                  {sessions.slice(0, 10).map((s, i) => (
-                    <tr key={s.session_id || i} className="group hover:bg-zinc-800/20 transition-colors">
+                  {sessions.slice(0, 20).map((s, i) => (
+                    <tr
+                      key={s.session_id || i}
+                      onClick={() => openSessionReplay(s.session_id)}
+                      className="group hover:bg-zinc-800/35 transition-colors cursor-pointer"
+                    >
                       <td className="px-6 py-4">
-                        <div className="text-sm text-zinc-200 font-medium line-clamp-1 max-w-[240px] group-hover:text-white transition-colors" title={s.topic_text}>
-                          {s.topic_text}
+                        <div className="flex items-center gap-2">
+                          <span className="text-sm text-zinc-200 font-medium line-clamp-1 max-w-[240px] group-hover:text-white transition-colors" title={s.topic_text}>
+                            {s.topic_text}
+                          </span>
+                          {s.total_topic_attempts > 1 && (
+                            <span className="px-1.5 py-0.5 rounded bg-violet-500/15 border border-violet-500/30 text-[10px] font-bold text-violet-300 shrink-0">
+                              #{s.attempt_number}
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-4 text-center">
@@ -404,25 +515,42 @@ export default function Dashboard({ onBack }) {
                           {s.track_name}
                         </span>
                       </td>
-                      <td className="px-4 py-4 text-center">
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900/50 border border-zinc-800/50 group-hover:border-sky-500/30 transition-colors">
-                          <span className={`font-bold text-xs ${getScoreColor(s.clarity_score)} ${!s.clarity_score ? 'text-zinc-600 italic' : 'text-sky-400'}`}>
-                            {formatScore(s.clarity_score)}
-                          </span>
-                        </div>
+                      <td className="px-3 py-4 text-center">
+                        <span className={`font-bold text-xs ${getScoreColor(s.depth_score)} ${!s.depth_score ? 'text-zinc-600' : 'text-violet-400'}`}>
+                          {s.depth_score ?? "—"}
+                        </span>
                       </td>
-                      <td className="px-4 py-4 text-center">
-                        <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900/50 border border-zinc-800/50 group-hover:border-amber-500/30 transition-colors">
-                          <span className={`font-bold text-xs ${getScoreColor(s.structure_score)} ${!s.structure_score ? 'text-zinc-600 italic' : 'text-amber-400'}`}>
-                            {formatScore(s.structure_score)}
-                          </span>
-                        </div>
+                      <td className="px-3 py-4 text-center">
+                        <span className={`font-bold text-xs ${getScoreColor(s.structure_score)} ${!s.structure_score ? 'text-zinc-600 italic' : 'text-amber-400'}`}>
+                          {formatScore(s.structure_score)}
+                        </span>
                       </td>
-                      <td className="px-4 py-4 text-center">
-                        <span className="text-rose-400 font-black text-xs tabular-nums">{s.filler_word_count ?? "—"}</span>
+                      <td className="px-3 py-4 text-center">
+                        <span className={`font-bold text-xs ${getScoreColor(s.clarity_score)} ${!s.clarity_score ? 'text-zinc-600 italic' : 'text-sky-400'}`}>
+                          {formatScore(s.clarity_score)}
+                        </span>
+                      </td>
+                      <td className="px-3 py-4 text-center">
+                        <span className={`font-bold text-xs ${getScoreColor(s.delivery_score)} ${!s.delivery_score ? 'text-zinc-600' : 'text-emerald-400'}`}>
+                          {s.delivery_score ?? "—"}
+                        </span>
+                      </td>
+                      <td className="px-3 py-4 text-center">
+                        <span className="text-cyan-400 font-bold text-xs tabular-nums">
+                          {s.wpm ? `${s.wpm}` : "—"}
+                        </span>
                       </td>
                       <td className="px-6 py-4 text-right text-xs text-zinc-500 tabular-nums">
-                        {s.created_at ? new Date(s.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : "—"}
+                        <div className="inline-flex items-center justify-end gap-2">
+                          <span>
+                            {s.created_at ? new Date(s.created_at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : "—"}
+                          </span>
+                          {loadingSessionId === s.session_id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-violet-400" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5 text-zinc-600 group-hover:text-violet-400 group-hover:translate-x-0.5 transition-all" />
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

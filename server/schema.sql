@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS analytics (
     confidence_score NUMERIC(3,1),
     clarity_score NUMERIC(3,1),
     structure_score NUMERIC(3,1),
+    depth_score NUMERIC(3,1),
+    delivery_score NUMERIC(3,1),
+    overall_score NUMERIC(3,1),
+    wpm INTEGER,
+    filler_density NUMERIC(4,1),
+    pause_count INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
     CONSTRAINT fk_analytics_session
         FOREIGN KEY(session_id)
@@ -72,6 +78,7 @@ CREATE TABLE IF NOT EXISTS generated_topics (
 CREATE INDEX IF NOT EXISTS idx_recordings_session_id ON recordings(session_id);
 CREATE INDEX IF NOT EXISTS idx_analytics_user_id ON analytics(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_user_topic ON sessions(user_id, topic_text);
 
 -- Create the Storage Bucket for 'recordings' if it doesn't exist
 INSERT INTO storage.buckets (id, name, public)

@@ -5,10 +5,12 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
-    "dev": "node index.js"
+    "dev": "node index.js",
+    "seed": "node scripts/seedTopics.js",
+    "reset-db": "node scripts/resetDatabase.js",
+    "test": "node --test tests/speechMetrics.test.js tests/questionBank.test.js"
   },
   "dependencies": {
-    "@google/genai": "^1.52.0",
     "@supabase/supabase-js": "^2.43.1",
     "bcryptjs": "^3.0.3",
     "cookie-parser": "^1.4.7",
